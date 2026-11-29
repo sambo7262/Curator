@@ -27,6 +27,7 @@ services:
       # Current ports (serverlist v6): UDP 8080/853/123/53, TCP 80/443/853/8443. Pin one explicitly.
       OPENVPN_PROTOCOL: "${PIA_PROTOCOL:-udp}"       # udp (faster) or tcp
       OPENVPN_ENDPOINT_PORT: "${PIA_PORT:-8080}"     # udp -> 8080 ; tcp -> 443
+      OPENVPN_CIPHERS: "aes-256-gcm,aes-128-gcm"     # PIA's current servers reject the strong preset's CBC cipher ("no shared cipher")
       UPDATER_PERIOD: "24h"                          # refresh PIA's server list daily (stale IPs = TLS handshake timeouts)
       OPENVPN_USER: "${PIA_USER}"
       OPENVPN_PASSWORD: "${PIA_PASSWORD}"
