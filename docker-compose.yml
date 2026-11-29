@@ -9,7 +9,7 @@
 services:
   # ─────────────────────────────── VPN tunnel (PIA via OpenVPN) ───────────────────────────────
   gluetun:
-    image: qmcgaw/gluetun:v3.41.1  # version-pinned on purpose; Docker auto-selects amd64. Bump by hand — see Watchtower note below.
+    image: qmcgaw/gluetun:3.41.4-rc2  # pinned; rc2 has the PIA port-forward fix (PR 3472: PF API reached via the real tunnel gateway; v3.41.1 timed out). Move to v3.41.4 final when released.
     container_name: gluetun
     labels:
       - "com.centurylinklabs.watchtower.enable=false"  # privacy-critical VPN: never auto-update; breaking config changes between versions
