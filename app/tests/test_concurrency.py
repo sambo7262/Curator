@@ -132,5 +132,61 @@ def test_locked_conn_serializes_execute():
     assert cur.fetchone()["n"] == 1
 
 
+
+def test_locked_conn_reads_rows_inside_the_lock():
+    """The rows are fully read BEFORE the lock is released: once execute() returns, reading the
+    result must never touch the connection again (a live cursor let two workers step the one
+    connection at once — the local test_concurrency segfault)."""
+    conn = _conn()
+    _seed(conn, 3)
+    lock = threading.Lock()
+    lc = scheduler.LockedConn(conn, lock)
+    res = lc.execute("SELECT arr_id FROM items ORDER BY arr_id")
+    conn.close()                                   # any later cursor step would now raise
+    assert res.fetchone()["arr_id"] == "0"
+    assert [r["arr_id"] for r in res.fetchall()] == ["1", "2"]
+    assert res.fetchone() is None
+
+
+def test_locked_conn_exposes_rowcount_and_lastrowid():
+    conn = _conn()
+    lc = scheduler.LockedConn(conn, threading.Lock())
+    _seed(lc, 2)
+    upd = lc.execute("UPDATE items SET status = 'stuck' WHERE arr_id IN ('0', '1')")
+    assert upd.rowcount == 2
+    ins = lc.execute(
+        """INSERT INTO items (arr_app, arr_id, kind, gap_type, artist_or_author, title, foreign_id,
+                              quality_profile_id, status, discovered_at, last_seen_at, attempt_count)
+           VALUES ('lidarr', 'x', 'album', 'missing', 'A', 'T', 'fx', 1, 'pending',
+                   '2020-01-01T00:00:00Z', '2020-01-01T00:00:00Z', 0)""")
+    assert ins.lastrowid is not None and ins.lastrowid > 0
+
+
+def test_locked_conn_survives_heavy_concurrent_reads_and_writes():
+    """Many threads hammering one LockedConn with get_gap reads + status writes: no crash, no error."""
+    conn = connect(":memory:")
+    run_migrations(conn)
+    _seed(conn, 20)
+    lc = scheduler.LockedConn(conn, threading.Lock())
+    errors = []
+
+    def _work(n):
+        try:
+            for i in range(200):
+                aid = str((n + i) % 20)
+                row = repo.get_gap(lc, "lidarr", aid)
+                assert row is not None and row["arr_id"] == aid
+                repo.set_status(lc, "lidarr", aid, "stuck" if i % 2 else "pending")
+        except Exception as e:  # noqa: BLE001
+            errors.append(e)
+
+    threads = [threading.Thread(target=_work, args=(n,)) for n in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert not errors, errors[:3]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

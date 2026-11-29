@@ -58,6 +58,30 @@ def _iso(dt: _dt.datetime) -> str:
     return dt.astimezone(_dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+class _LockedResult:
+    """The rows of one query, fully read WHILE the lock was held — a minimal cursor stand-in.
+
+    Returning the live sqlite cursor let callers (repo.get_gap -> .fetchone()) step the statement
+    AFTER the lock was released, so two workers could drive the one connection at once (sqlite3
+    forbids it; locally it segfaulted test_concurrency ~1 run in 3). Covers everything repo.py uses:
+    fetchone / fetchall / iteration / rowcount / lastrowid."""
+
+    def __init__(self, cur):
+        self._rows = cur.fetchall()
+        self.rowcount = cur.rowcount
+        self.lastrowid = cur.lastrowid
+
+    def fetchone(self):
+        return self._rows.pop(0) if self._rows else None
+
+    def fetchall(self):
+        rows, self._rows = self._rows, []
+        return rows
+
+    def __iter__(self):
+        return iter(self.fetchall())
+
+
 class LockedConn:
     """A thin writer-lock proxy over the single sqlite connection (Shape B, D-16).
 
@@ -72,7 +96,8 @@ class LockedConn:
 
     def execute(self, *args, **kwargs):
         with self._lock:
-            return self._conn.execute(*args, **kwargs)
+            # Read the rows BEFORE releasing the lock (see _LockedResult) — never hand out a live cursor.
+            return _LockedResult(self._conn.execute(*args, **kwargs))
 
     def __getattr__(self, name):
         # Delegate any other attribute (row_factory, etc.) to the wrapped connection.
