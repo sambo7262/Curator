@@ -267,3 +267,58 @@ on `/status` until the count recovers. No action needed here beyond keeping the 
 > confirmed on the NAS via the two probes in `.planning/phases/phase-5/05-05-LIVE-PROBE.md` (mirrors
 > the Phase-4 A1/A2/A3 probes). The offline code already uses the research-confirmed shapes, so this
 > is a truth-pin, not a blocker.
+
+## Troubleshooting — gluetun won't come up / VPN down
+
+Learned the hard way (2026-11-28: PIA rotated servers, ports and ciphers; the pinned gluetun went stale).
+Work top to bottom. Every command runs over SSH on the NAS.
+
+**0. Don't trust the first "unhealthy".** gluetun takes 1–2 minutes to connect. The compose gives it a 2-minute
+grace period, but if Container Manager still reports the build failed, wait 2–3 minutes and read the log
+before changing anything. If gluetun turns healthy later, run the project again so slskd + curator start.
+
+**1. Read the log (filtered):**
+```bash
+sudo docker logs gluetun 2>&1 | grep -iE "openvpn|vpn\]|Public IP|port forward|ERROR|WARN" | tail -30
+```
+
+**2. Match the symptom:**
+
+| Log line | Meaning | Fix |
+|---|---|---|
+| `Public IP address is … (Canada …)` then `port forwarded is NNNNN` | All good | — |
+| `TUN device is not available` / `/dev/net/tun` | TUN module not loaded (often after a DSM reboot/update) | `sudo insmod /lib/modules/tun.ko`; add a DSM Task Scheduler **Boot-up** task (root) running the same |
+| `TLS key negotiation failed` (UDP) or `TCP: connect … Operation timed out` on several servers | Stale server IPs or retired ports | Step 3 (server list), then step 4 (ports) |
+| `AUTH_FAILED,Data channel cipher negotiation failed (no shared cipher)` | PIA dropped the cipher gluetun offers | Set `OPENVPN_CIPHERS` (currently `aes-256-gcm,aes-128-gcm`) |
+| `AUTH_FAILED` (nothing about ciphers) | Bad PIA credentials / lapsed account | Check `PIA_USER` (`p1234567`, not email) / `PIA_PASSWORD`; log in at privateinternetaccess.com |
+| `port forwarding … getSignature`/`bindPort … timeout` | Stale saved PF data, or a gluetun PF bug | Stop project, `sudo rm /volume1/docker/gluetun/piaportforward.json`, rebuild. Still failing → check gluetun releases for a PIA PF fix and bump the image |
+
+**3. Is the server list current?** Compare against PIA's live list:
+```bash
+# PIA's current OpenVPN servers + ports for the region (no VPN needed; fetches public metadata only)
+curl -s https://serverlist.piaservers.net/vpninfo/servers/v6 | head -1 | python3 -c '
+import json,sys; d=json.load(sys.stdin)
+print("ports:", d["groups"]["ovpnudp"], d["groups"]["ovpntcp"])
+[print(r["name"], r["servers"].get("ovpnudp")) for r in d["regions"] if r["name"]=="CA Vancouver"]'
+# refresh gluetun's copy (UPDATER_PERIOD=24h normally keeps it fresh once the VPN is up)
+sudo docker run --rm -v /volume1/docker/gluetun:/gluetun qmcgaw/gluetun:3.41.4-rc2 update -enduser -providers "private internet access"
+```
+
+**4. Can the NAS reach PIA at all?** (`IP` = a server address from the log or step 3; `PORT` = the configured port)
+```bash
+IP=107.182.123.189; PORT=443
+for t in "1.1.1.1 443" "$IP $PORT"; do set -- $t; timeout 10 bash -c "</dev/tcp/$1/$2" 2>/dev/null && echo "$1:$2 OK" || echo "$1:$2 FAIL"; done
+```
+`1.1.1.1 OK` + PIA `FAIL` → that IP/port is dead (stale list or retired port) or your network blocks it. Run
+`nc -vz -G 10 $IP $PORT` from a laptop on the same Wi-Fi: if that fails too, it's not the NAS. The PIA app's
+Settings → Protocols → Remote Port dropdown lists the ports PIA currently serves; set `PIA_PROTOCOL`/`PIA_PORT`
+in `.env` to match (UDP 8080 or TCP 443 as of 2026-11).
+
+**5. slskd lost its network after gluetun restarted.** slskd shares gluetun's network; when the gluetun
+container restarts, slskd's healthcheck fails and `autoheal` restarts it within ~3 minutes. If slskd is stuck
+anyway: `sudo docker restart slskd`. If gluetun was *recreated* (rebuild), rebuild the whole project.
+
+**Staying current:** gluetun is pinned on purpose (privacy-critical, breaking changes between versions). Watch
+github.com/qdm12/gluetun → Watch → Custom → **Releases**, and read release notes for "Private Internet Access"
+fixes. Bump the `image:` tag by hand (Docker Hub tags have NO leading `v` for release candidates, e.g.
+`3.41.4-rc2`).

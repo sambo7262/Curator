@@ -44,7 +44,15 @@ services:
     volumes:
       - /volume1/docker/gluetun:/gluetun  # persist forwarded port (60-day) + auth (survives reboot)
     restart: unless-stopped
-    # gluetun ships a built-in healthcheck (used by slskd's depends_on). Runs its tunnel as root by design.
+    # gluetun's built-in healthcheck (used by slskd's depends_on), with a longer grace period: the image default
+    # (10s) flags gluetun "unhealthy" before OpenVPN finishes connecting, so Container Manager reported the
+    # build as failed and never started slskd/curator even though the VPN came up a minute later.
+    healthcheck:
+      test: ["CMD", "/gluetun-entrypoint", "healthcheck"]
+      interval: 10s
+      timeout: 5s
+      start_period: 2m
+      retries: 3
 
   # ─────────────────────────────── Soulseek daemon ───────────────────────────────
   slskd:
@@ -52,6 +60,7 @@ services:
     container_name: slskd
     labels:
       - "com.centurylinklabs.watchtower.enable=true"   # auto-update: lower-risk app, rides latest
+      - "autoheal=true"                                # restarted by the autoheal service when unhealthy (below)
     network_mode: "service:gluetun"      # share VPN netns — NO ports/networks here (they live on gluetun)
     user: "${PUID}:${PGID}"              # slskd uses the `user:` directive, NOT PUID/PGID env vars
     depends_on:
@@ -73,6 +82,34 @@ services:
     volumes:
       - /volume1/docker/slskd:/app        # slskd config/state
       - /volume1/data:/data               # SAME identical path everywhere (INFRA-06, atomic hardlinks)
+    restart: unless-stopped
+    # If the gluetun container restarts, slskd is left in gluetun's OLD (dead) network namespace and never
+    # recovers on its own. This check fails exactly then: gluetun's control server (:8000) is no longer
+    # reachable on localhost. It deliberately does NOT check slskd's own /health, which can be unhealthy
+    # for a long time during a share scan (upstream uses a 60m start period) and would cause restart loops.
+    healthcheck:
+      test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/8000"]
+      interval: 60s
+      timeout: 5s
+      start_period: 2m
+      retries: 3
+
+  # ─────────────────────────────── autoheal (restart unhealthy slskd) ───────────────────────────────
+  # Docker never restarts an "unhealthy" container by itself. autoheal watches containers labelled
+  # autoheal=true (only slskd) and restarts them when their healthcheck fails.
+  autoheal:
+    image: willfarrell/autoheal:latest
+    container_name: autoheal
+    labels:
+      - "com.centurylinklabs.watchtower.enable=true"
+    environment:
+      AUTOHEAL_CONTAINER_LABEL: "autoheal"
+      AUTOHEAL_INTERVAL: "30"            # seconds between checks
+      AUTOHEAL_START_PERIOD: "300"       # don't act in the first 5 min after autoheal itself starts (NAS boot)
+      TZ: "${TZ}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock   # needed to restart containers; it only touches autoheal=true ones
+    network_mode: none                   # needs no network, only the Docker socket
     restart: unless-stopped
 
   # ─────────────────────────────── Curator app stub ───────────────────────────────
