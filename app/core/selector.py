@@ -18,7 +18,8 @@ Accepted = Tuple[float, Candidate, List[str]]
 
 # Format preference order (best -> worst) for the tie-break. Lossless first, then mp3-320. This is a
 # preference among EQUALLY-MATCHED accepts only — it never overrides match distance, which sorts first.
-_FORMAT_PREFERENCE = ("flac", "alac", "wav", "ape", "m4a", "mp3", "aac", "ogg")
+_FORMAT_PREFERENCE = ("flac", "alac", "wav", "ape", "m4a", "mp3", "aac", "ogg",
+                      "epub", "azw3", "mobi", "pdf")   # ebooks: only ever compared among books
 
 
 def _format_rank(candidate: Candidate) -> int:
@@ -28,7 +29,7 @@ def _format_rank(candidate: Candidate) -> int:
     so a format-less accept never tie-beats a real one. Pure; never raises.
     """
     best = len(_FORMAT_PREFERENCE)
-    for f in candidate.audio_files():
+    for f in candidate.audio_files() or candidate.book_files():
         if f.extension in _FORMAT_PREFERENCE:
             best = min(best, _FORMAT_PREFERENCE.index(f.extension))
     return best

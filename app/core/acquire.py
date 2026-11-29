@@ -97,10 +97,44 @@ def _relax_query(query: str) -> str:
     return re.sub(r"\s+", " ", relaxed).strip()
 
 
+def _main_title(title: Optional[str]) -> str:
+    """A book's main title without its subtitle ("Project Hail Mary: A Novel" -> "Project Hail Mary").
+    Share file names almost never carry the subtitle, and slskd requires EVERY query token to appear."""
+    t = title or ""
+    for sep in (":", " - ", "("):
+        if sep in t:
+            t = t.split(sep, 1)[0]
+    return t.strip() or (title or "").strip()
+
+
 def _search_query(item: GapItem) -> str:
     """Build the slskd free-text search query for a gap from its neutral identity fields only."""
-    parts = [p for p in (item.artist_or_author, item.title) if p]
-    return " ".join(parts).strip() or (item.title or "")
+    title = _main_title(item.title) if item.kind == "book" else item.title
+    parts = [p for p in (item.artist_or_author, title) if p]
+    return " ".join(parts).strip() or (title or "")
+
+
+def _relaxed_query(item: GapItem, query: str) -> str:
+    """The D-08 relaxed retry query. Books retry on the main title ALONE (author spellings/initials on
+    shares vary wildly: 'J.R.R.' / 'J. R. R.' / 'Tolkien'); the gate still anchors on the author, so a
+    broader search cannot accept a different author's book. Music keeps the year/edition strip."""
+    if item.kind == "book":
+        return _main_title(item.title) or _relax_query(query)
+    return _relax_query(query)
+
+
+def _prepare_candidates(candidates: List[Candidate], manifest) -> List[Candidate]:
+    """Books: explode each peer response into one Candidate per ebook file (candidate.book_candidates)
+    — a book is ONE file, so the gate grades/matches each file and the download takes only that file.
+    Music candidates pass through unchanged."""
+    if getattr(manifest, "kind", "album") != "book":
+        return candidates
+    from core.candidate import book_candidates
+
+    out: List[Candidate] = []
+    for c in candidates:
+        out.extend(book_candidates(c))
+    return out
 
 
 def _collect_candidates(slskd, query: str, settings, now, build_candidate, poll_hook) -> List[Candidate]:
@@ -264,7 +298,12 @@ def _import_and_verify(item, adapter, staging_path_str, staged_id, conn, setting
         except Exception as e:
             log.warning("staging purge of %s hiccuped (ignored): %s", _identity(item), e)
 
-    decisions = adapter.manual_import_candidates(staging_path_str)
+    if item.kind == "book":
+        # Books: tell the adapter which book this file is FOR, so a file Readarr maps to a different
+        # title is dropped (never imported over another book). Music keeps the 1-arg protocol call.
+        decisions = adapter.manual_import_candidates(staging_path_str, expected_id=item.arr_id)
+    else:
+        decisions = adapter.manual_import_candidates(staging_path_str)
     if not decisions:
         # Nothing importable: with filterExistingFiles the *arr drops files whose track it already has,
         # so an all-dropped result is overwhelmingly "we already own these" (a single inside an album we
@@ -398,14 +437,18 @@ def acquire_item(
     #    retry ONCE with a relaxed query (D-08); still declined -> stuck.
     repo.set_status(conn, item.arr_app, item.arr_id, "searching")
     query = _search_query(item)
-    candidates = _collect_candidates(slskd, query, settings, now, build_candidate, poll_hook)
+    candidates = _prepare_candidates(
+        _collect_candidates(slskd, query, settings, now, build_candidate, poll_hook), manifest
+    )
     accepted, reasons = _accepted_order(candidates, manifest, profile, gate_evaluate)
 
     if not accepted:
         log.info("%s: query '%s' (%d candidates) declined by gate: %s",
                  _identity(item), query, len(candidates), _summarize_reasons(reasons))
-        relaxed = _relax_query(query)
-        candidates = _collect_candidates(slskd, relaxed, settings, now, build_candidate, poll_hook)
+        relaxed = _relaxed_query(item, query)
+        candidates = _prepare_candidates(
+            _collect_candidates(slskd, relaxed, settings, now, build_candidate, poll_hook), manifest
+        )
         accepted, reasons = _accepted_order(candidates, manifest, profile, gate_evaluate)
         if not accepted:
             log.info("%s: nothing passed the gate after relaxed retry '%s' (%d candidates) -> stuck: %s",
@@ -446,6 +489,12 @@ def acquire_item(
         landing_name = getattr(handle, "landing_dir_name", "") or _batch_label(item)
         staging_dir = staging.staging_path(settings.staging_root, landing_name)
         staging_path_str = str(staging_dir)
+        if item.kind == "book":
+            # A book is ONE file, often landing in a peer dir shared by other books ("eBooks"): import,
+            # purge and quarantine exactly that file so a concurrent book's file is never touched.
+            names = getattr(handle, "landing_file_names", ()) or ()
+            if names:
+                staging_path_str = str(staging_dir / names[0])
         staged_id = repo.record_staged_file(conn, item_id, staging_path_str) if item_id else None
 
         try:

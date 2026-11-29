@@ -101,7 +101,7 @@ def evaluate(
     for cand in candidates:
         label = cand.folder or "<candidate>"
 
-        q_ok, q_reason = quality.gate(cand, profile)
+        q_ok, q_reason = quality.gate(cand, profile, manifest.kind)
         if not q_ok:
             reasons.append(f"[{label}] excluded: {q_reason}")
             continue
@@ -115,7 +115,7 @@ def evaluate(
         eligible.append((dist, cand, score_reasons))
         reasons.append(f"[{label}] eligible: quality+fakeflac OK, match dist={dist:.2f}")
 
-    decision, _rec_chosen, distance, decision_reasons = matching.recommend(eligible, cfg)
+    decision, _rec_chosen, distance, decision_reasons = matching.recommend(eligible, cfg, manifest.kind)
     reasons.extend(decision_reasons)
 
     chosen: Optional[Candidate] = None

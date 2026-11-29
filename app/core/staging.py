@@ -78,6 +78,18 @@ def purge_staging(staging_dir, root) -> None:
     being discarded anyway. The guard guarantees we only ever rmtree strictly inside `root`.
     """
     assert_under_root(staging_dir, root)
+    target = Path(staging_dir)
+    if target.is_file():
+        # A BOOK stages as ONE file inside the peer's (often shared, e.g. "eBooks") landing dir: remove
+        # only that file, then the dir if it is now empty — never another book's file beside it.
+        target.unlink(missing_ok=True)
+        parent = target.parent
+        if parent.resolve() != Path(root).resolve():
+            try:
+                parent.rmdir()          # only succeeds when empty — a sibling book keeps the dir
+            except OSError:
+                pass
+        return
     shutil.rmtree(staging_dir, ignore_errors=True)
 
 
@@ -90,6 +102,12 @@ def quarantine_staging(staging_dir, quarantine_root, label: str) -> Path:
     """
     dest = Path(quarantine_root) / f"{label}-{int(time.time())}"
     assert_under_root(dest, quarantine_root)
+    if Path(staging_dir).is_file():
+        # A single staged book file goes INTO its own quarantine dir (the TTL sweep only ages dirs),
+        # leaving any sibling file in the shared landing dir untouched.
+        dest.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(staging_dir), str(dest / Path(staging_dir).name))
+        return dest
     shutil.move(str(staging_dir), str(dest))
     return dest
 

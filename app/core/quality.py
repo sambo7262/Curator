@@ -39,6 +39,23 @@ _LOSSLESS_EXTENSIONS = frozenset({"flac", "alac", "wav", "ape", "m4a"})
 _LOSSY_EXTENSIONS = frozenset({"mp3", "aac", "ogg"})
 
 
+# Book-format ladder (worst -> best): PDF < MOBI < AZW3 < EPUB. Same neutral-int idea as the music
+# ladder, keyed by FILE EXTENSION (not *arr vocabulary). The Readarr adapter maps its quality NAMES onto
+# exactly these ints, so a book Profile's allowed/cutoff compare directly against book_rank_for().
+BOOK_RANK_PDF = 1
+BOOK_RANK_MOBI = 2
+BOOK_RANK_AZW3 = 3
+BOOK_RANK_EPUB = 4
+BOOK_RANKS = {"pdf": BOOK_RANK_PDF, "mobi": BOOK_RANK_MOBI, "azw3": BOOK_RANK_AZW3, "epub": BOOK_RANK_EPUB}
+
+
+def book_rank_for(extension: str) -> Optional[int]:
+    """Map an ebook file extension to its neutral book rank, or None if unknown. Pure; never raises."""
+    if not isinstance(extension, str):
+        return None
+    return BOOK_RANKS.get(extension.lower().lstrip("."))
+
+
 @dataclass(frozen=True)
 class Profile:
     """A NEUTRAL, already-normalized quality profile (SP-1) — the firewall-clean Profile type.
@@ -82,8 +99,12 @@ def rank_for(extension: str, bitrate_kbps: Optional[int]) -> Optional[int]:
     return None
 
 
-def gate(candidate, profile: Profile) -> Tuple[bool, str]:
+def gate(candidate, profile: Profile, kind: str = "album") -> Tuple[bool, str]:
     """The QUAL-02 no-downgrade format/bitrate gate (verbatim per RESEARCH 442-451).
+
+    kind="book" grades the candidate's EBOOK files on the book ladder instead (book_rank_for). A book
+    candidate with no ebook file is rejected outright — previously a book candidate had no audio files,
+    so the audio loop below never ran and every book passed vacuously with no format check at all.
 
     Evaluate EVERY wanted audio file (audio_files()): map each to a rank; reject the WHOLE candidate
     if any file's rank is unknown / not in profile.allowed, or below profile.cutoff_rank. Returns
@@ -91,6 +112,23 @@ def gate(candidate, profile: Profile) -> Tuple[bool, str]:
     follow RESEARCH 334. Pure; the pre-download structural defense against Pitfall 3 (downgrades).
     """
     allowed_str = sorted(profile.allowed)
+    if kind == "book":
+        books = candidate.book_files()
+        if not books:
+            return False, "quality REJECT: no ebook file in candidate"
+        for f in books:
+            rank = book_rank_for(f.extension)
+            if rank is None or rank not in profile.allowed:
+                return False, (
+                    f"quality REJECT: {f.filename} (book rank {rank}) not in profile "
+                    f"allowed={allowed_str} cutoff={profile.cutoff_rank}"
+                )
+            if rank < profile.cutoff_rank:
+                return False, (
+                    f"quality REJECT: {f.filename} book rank {rank} below cutoff "
+                    f"{profile.cutoff_rank} (no downgrade)"
+                )
+        return True, "quality OK: ebook format >= cutoff"
     for f in candidate.audio_files():
         rank = rank_for(f.extension, f.bitrate_kbps)
         if rank is None or rank not in profile.allowed:

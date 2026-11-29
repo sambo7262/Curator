@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from typing import List, Optional, Tuple
 
 from rapidfuzz import fuzz
+from rapidfuzz.utils import default_process
 
 from core.candidate import Candidate
 from core.manifest import Manifest
@@ -97,6 +98,19 @@ def _same_release(a: Candidate, b: Candidate, thresh: float) -> bool:
     )
 
 
+def _is_same_copy(best: Candidate, other: Candidate, other_d: float, cfg: MatchConfig, kind: str) -> bool:
+    """Is a near-tie runner-up just another copy of the best (not cross-release ambiguity)?
+
+    Music: the fuzzy parsed (artist, album) comparison (_same_release). Books: peers name the SAME
+    book every which way ('Author - Title', 'Title - Author', 'Title' under an author dir), so their
+    parsed pieces disagree even for identical books. A book runner-up that ITSELF scores within
+    strong_thresh is, by construction, a close STRICT-title + author match to the one anchored
+    manifest — the same book; only a sub-strong runner-up within the gap counts as a rival."""
+    if kind == "book":
+        return other_d <= cfg.strong_thresh
+    return _same_release(best, other, cfg.same_album_thresh)
+
+
 def _track_count_distance(cand_audio_files: int, manifest_tracks: int) -> float:
     """|cand - manifest| / manifest, clamped to [0,1]. 1.0 when the manifest declares no tracks.
 
@@ -140,6 +154,95 @@ def _track_title_coverage(
     return sum(dists) / total, matched, total
 
 
+def _title_distance(a: Optional[str], b: Optional[str]) -> float:
+    """STRICT title distance for books: 1 - token_sort_ratio/100 over punctuation-stripped text.
+
+    token_set_ratio (the music metric) scores a SUBSET as identical, so "Dune" would equal "Dune
+    Messiah" and a sequel/companion/study guide would be accepted for the wanted book — the dominant
+    wrong-book failure in series-heavy libraries. token_sort_ratio keeps order tolerance but charges
+    for every extra token. Empty side -> 1.0 (max penalty), never a crash."""
+    na, nb = default_process(_norm(a)), default_process(_norm(b))
+    if not na or not nb:
+        return 1.0
+    return 1.0 - (fuzz.token_sort_ratio(na, nb) / 100.0)
+
+
+def _title_variants(title: str) -> List[str]:
+    """The manifest title plus its main-title-only form ("Project Hail Mary: A Novel" -> "Project
+    Hail Mary"). Share filenames usually omit the subtitle, so the gate scores against both."""
+    variants = [title] if title else []
+    for sep in (":", " - ", "("):
+        if title and sep in title:
+            head = title.split(sep, 1)[0].strip()
+            if head and head not in variants:
+                variants.append(head)
+    return variants
+
+
+def score_book(
+    candidate: Candidate, manifest: Manifest, cfg: MatchConfig = MatchConfig()
+) -> Tuple[float, List[str]]:
+    """Score a single-ebook-file Candidate against a BOOK manifest (author -> artist, title -> album).
+
+    Books are not albums: there is no track list and no track count, so the music score() — whose
+    heaviest sub-distance is track-count — capped EVERY book at distance 0.40 (0 audio files vs 1) and
+    declined them all. Here the distance is the weighted average of just two sub-distances:
+
+      * title  (w_album)  — STRICT (_title_distance), best over the manifest title variants x the file
+                           name's parsed pieces (either side of 'A - B', or the whole stem).
+      * author (w_artist) — lenient token_set (handles "Weir, Andy" / initials spacing), best over the
+                           file name's pieces AND every directory segment (Soulseek nests
+                           books/<Author>/<Title>/file and flat `Author - Title.epub` alike).
+
+    Both orientations of 'A - B' are tried, so `Title - Author.epub` matches like `Author - Title`.
+    A candidate that isn't exactly ONE ebook file is declined (book_candidates guarantees one; this is
+    the safety net). Pure; never raises; reads no uploader fields (Pitfall 5)."""
+    from core import release_parse
+
+    books = candidate.book_files()
+    if len(books) != 1:
+        return 1.0, [f"DECLINE book candidate has {len(books)} ebook files (need exactly 1)"]
+    f = books[0]
+    path = (f.filename or "").replace("\\", "/")
+    segs = [s for s in path.split("/") if s.strip()]
+    stem = segs[-1].rsplit(".", 1)[0] if segs else ""
+    p = release_parse.parse(stem)
+    pieces = [x for x in (p.artist, p.album) if x]
+    whole = " ".join(pieces)
+    # Series-style names ('Author - Series 01 - Title', Calibre's default) split further: every
+    # ' - ' segment is a candidate title/author on its own (an exact segment, so 'Dune Messiah'
+    # still never equals 'Dune').
+    for x in list(pieces):
+        if " - " in x:
+            pieces.extend(seg.strip() for seg in x.split(" - ") if seg.strip())
+
+    title_opts = pieces + ([whole] if whole else [])
+    author_opts = list(pieces)
+    for seg in segs[:-1]:
+        cleaned = release_parse.parse(seg)
+        author_opts.extend(x for x in (cleaned.artist, cleaned.album) if x)
+
+    variants = _title_variants(manifest.album) or [manifest.album]
+    dt, t_best = 1.0, None
+    for v in variants:
+        for t in title_opts:
+            d = _title_distance(t, v)
+            if d < dt:
+                dt, t_best = d, t
+    da, a_best = 1.0, None
+    for a in author_opts:
+        d = _str_distance(a, manifest.artist)
+        if d < da:
+            da, a_best = d, a
+
+    total_w = cfg.w_artist + cfg.w_album
+    total = (cfg.w_artist * da + cfg.w_album * dt) / total_w if total_w else 1.0
+    return total, [
+        f"author '{a_best}' vs '{manifest.artist}' dist={da:.2f}",
+        f"title '{t_best}' vs '{manifest.album}' dist={dt:.2f}",
+    ]
+
+
 def score(
     candidate: Candidate, manifest: Manifest, cfg: MatchConfig = MatchConfig()
 ) -> Tuple[float, List[str]]:
@@ -159,6 +262,9 @@ def score(
     It does NOT read the uploader identity/slots/speed fields (Pitfall 5 — selector-only) and does NOT
     score year / label / catalog / format (anchoring rule, Pitfall 1).
     """
+    if manifest.kind == "book":
+        return score_book(candidate, manifest, cfg)
+
     penalties: List[float] = []
     weights: List[float] = []
     reasons: List[str] = []
@@ -207,7 +313,7 @@ def score(
 
 
 def recommend(
-    scored: List[Scored], cfg: MatchConfig = MatchConfig()
+    scored: List[Scored], cfg: MatchConfig = MatchConfig(), kind: str = "album"
 ) -> Tuple[str, Optional[Candidate], float, List[str]]:
     """Collapse beets' strong/medium/none tiers into ACCEPT / DECLINE (MATCH-02, precision over recall).
 
@@ -253,7 +359,7 @@ def recommend(
         c
         for d, c, _ in ordered[1:]
         if (d - best_d) < cfg.rec_gap_thresh
-        and not _same_release(best_c, c, cfg.same_album_thresh)
+        and not _is_same_copy(best_c, c, d, cfg, kind)
     ]
     if rivals:
         return (

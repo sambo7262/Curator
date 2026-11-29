@@ -39,6 +39,17 @@ class CircuitBreaker:
         # Mirror the inner adapter's identity so the breaker is a transparent ArrAdapter.
         self.app = getattr(inner, "app", "readarr")
 
+    def __getattr__(self, name: str):
+        """Forward every OTHER adapter method (get_manifest, get_quality_profile, get_queue_status,
+        manual_import_candidates, execute_import, verify_imported, imported_track_count) to the inner
+        adapter. Only get_wanted is breaker-guarded; the rest are already best-effort (the Readarr
+        adapter swallows its own faults to safe defaults). Without this the scheduler's first call on
+        a book (get_queue_status) raised AttributeError, so EVERY book error-skipped before a search.
+        Only consulted for names not found normally; private names never forward (no init recursion)."""
+        if name.startswith("_"):
+            raise AttributeError(name)
+        return getattr(self._inner, name)
+
     def _now(self) -> float:
         """Monotonic clock (immune to wall-clock jumps) for the cooldown elapsed-time check."""
         return time.monotonic()

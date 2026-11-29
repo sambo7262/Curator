@@ -60,6 +60,14 @@ class TransferHandle:
     filenames: tuple = ()
     landing_dir_name: str = ""
 
+    @property
+    def landing_file_names(self) -> tuple:
+        """NEUTRAL basenames of the enqueued files as they land under landing_dir_name (slskd keeps
+        the peer's file name). The book path imports + purges exactly this one file, not the dir."""
+        return tuple(
+            fn.replace("\\", "/").rsplit("/", 1)[-1] for fn in self.filenames if fn
+        )
+
 
 def _remote_folder_leaf(remote_dir: str) -> str:
     """Return the last path segment of a slskd remote folder, splitting on BOTH `\\` and `/`.

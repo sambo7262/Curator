@@ -180,7 +180,7 @@ class FakeAdapter:
     def get_quality_profile(self, profile_id):
         return self._profile
 
-    def manual_import_candidates(self, path, download_id=None):
+    def manual_import_candidates(self, path, download_id=None, expected_id=None):
         return list(self._candidates_subset)
 
     def execute_import(self, decisions):

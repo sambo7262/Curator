@@ -5,13 +5,17 @@
 #
 # Phase 3 DEFINES + tests this contract against fixture JSON; Phase 4 populates it from real slskd
 # search results (via build_candidate / Candidate.from_slskd below — the single mapping seam).
-from dataclasses import dataclass, field
-from typing import Any, Dict, Optional, Tuple
+from dataclasses import dataclass, field, replace
+from typing import Any, Dict, List, Optional, Tuple
 
 from core import release_parse  # pure tokenizer; populates parsed_* at construction (no *arr, no I/O)
 
 # Audio extensions the matcher counts as "tracks" (Pitfall: a folder of .cue/.log/.jpg is not music).
 AUDIO_EXTENSIONS = frozenset({"flac", "mp3", "m4a", "alac", "ape", "wav", "ogg", "aac"})
+# Ebook extensions — the BOOK counterpart of AUDIO_EXTENSIONS. A book gap is satisfied by exactly ONE
+# of these files (never a folder of tracks), so the book path explodes each peer response into one
+# Candidate per book file (book_candidates below) and gates/downloads that single file.
+BOOK_EXTENSIONS = frozenset({"epub", "azw3", "mobi", "pdf"})
 
 
 @dataclass(frozen=True)
@@ -35,6 +39,10 @@ class CandidateFile:
     @property
     def is_audio(self) -> bool:
         return self.extension in AUDIO_EXTENSIONS
+
+    @property
+    def is_book(self) -> bool:
+        return self.extension in BOOK_EXTENSIONS
 
 
 @dataclass(frozen=True)
@@ -65,6 +73,10 @@ class Candidate:
     def audio_files(self) -> Tuple[CandidateFile, ...]:
         """The subset of files whose extension is a known audio extension (pure, no I/O)."""
         return tuple(f for f in self.files if f.is_audio)
+
+    def book_files(self) -> Tuple[CandidateFile, ...]:
+        """The subset of files whose extension is a known ebook extension (pure, no I/O)."""
+        return tuple(f for f in self.files if f.is_book)
 
     @property
     def audio_file_count(self) -> int:
@@ -227,3 +239,49 @@ def build_candidate(result: Dict[str, Any]) -> Candidate:
         parsed_format=parsed.format,
         raw=result,
     )
+
+
+def _book_stem(filename: str) -> str:
+    """Basename of a book file without its extension (`\\`- or `/`-separated paths), '' on garbage."""
+    if not isinstance(filename, str):
+        return ""
+    stem = filename.replace("\\", "/").rsplit("/", 1)[-1]
+    return stem.rsplit(".", 1)[0] if "." in stem else stem
+
+
+def book_candidates(candidate: Candidate) -> List[Candidate]:
+    """Explode one peer response into ONE Candidate per ebook file (the book acquisition unit).
+
+    A slskd response is everything ONE peer returned for the query — for a book that is typically the
+    same title in several formats (epub + mobi + pdf), sometimes an audiobook's mp3s or a whole author
+    folder. A book gap wants exactly one file, so each ebook file becomes its own Candidate: the
+    quality gate then grades that file's format, matching scores that file's name, and the download
+    enqueues ONLY that file (never the peer's whole folder). Non-book files are dropped.
+
+    parsed_artist/parsed_album are derived from the FILE NAME (`Author - Title.epub` is the dominant
+    convention), falling back to the parent directory for the author. The matcher still anchors on the
+    manifest and considers both orientations + every path segment (matching.score_book), so these are
+    only a best-effort first read. Uploader fields are carried through unchanged (selector-only, copied via replace()).
+    Pure; never raises."""
+    out: List[Candidate] = []
+    for f in candidate.book_files():
+        norm = (f.filename or "").replace("\\", "/")
+        folder = norm.rsplit("/", 1)[0] if "/" in norm else (candidate.folder or "")
+        parsed = release_parse.parse(_book_stem(f.filename))
+        artist = parsed.artist
+        if artist is None and folder:
+            artist = release_parse.parse(folder.rsplit("/", 1)[-1]).album
+        # dataclasses.replace copies the selector-only uploader fields WITHOUT this module reading them
+        # (the matching!=selection firewall grep in test_gate holds).
+        out.append(
+            replace(
+                candidate,
+                folder=folder,
+                files=(f,),
+                parsed_artist=artist,
+                parsed_album=parsed.album,
+                parsed_year=parsed.year,
+                parsed_format=f.extension,
+            )
+        )
+    return out

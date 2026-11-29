@@ -14,19 +14,14 @@ import httpx
 
 from adapters.base import GapItem  # noqa: F401  (used by Phase-4 verify_imported signature)
 from core.manifest import Manifest
-from core.quality import Profile
+from core.quality import BOOK_RANKS, Profile
 
 log = logging.getLogger(__name__)
 
 # Book quality NAME -> a neutral format ladder (worst -> best): PDF < MOBI < AZW3 < EPUB. These ints
 # ride the SAME neutral Profile type as music (core has no book-specific vocabulary). This map is the
 # firewall boundary for books: the Readarr quality-name vocabulary lives ONLY here. [A-R2: best-effort]
-_BOOK_FORMAT_RANKS = {
-    "pdf": 1,
-    "mobi": 2,
-    "azw3": 3,
-    "epub": 4,
-}
+_BOOK_FORMAT_RANKS = dict(BOOK_RANKS)   # same ints the core gate grades file extensions with
 
 
 def _book_rank_for_name(name: Optional[str]) -> Optional[int]:
@@ -54,6 +49,14 @@ class ReadarrAdapter:
         self._base = base_url.rstrip("/")
         self._client = client
         self._headers = {"X-Api-Key": api_key}   # [VERIFIED: Servarr v1 auth header]
+        # foreignBookId -> the BookResource get_wanted() just read (title + author included). The SAME
+        # adapter instance detects then acquires within one scheduler cycle, so get_manifest resolves
+        # from here with no extra request (GET /book has no foreignBookId filter — see get_manifest).
+        self._records: dict = {}
+
+    # Seconds between polls of the async ManualImport command (tests set 0).
+    _command_poll_seconds = 2.0
+    _command_wait_seconds = 120.0
 
     # Defensive cap mirroring LidarrAdapter — terminates even if Readarr reports bad pagination.
     _MAX_PAGES = 1000
@@ -110,6 +113,8 @@ class ReadarrAdapter:
                 mapped = self._map(rec, gap_type)
                 if mapped is not None:
                     out.append(mapped)
+                    if mapped.foreign_id:
+                        self._records[str(mapped.foreign_id)] = rec
         return out
 
     def _map(self, rec, gap_type: str):
@@ -181,36 +186,53 @@ class ReadarrAdapter:
             log.warning("readarr get_quality_profile(%s) degraded -> safe default: %s", profile_id, e)
             return self._SAFE_DEFAULT_PROFILE
 
-    def get_manifest(self, foreign_id: str) -> Manifest:
+    def _find_book(self, foreign_id: str) -> Optional[dict]:
+        """The BookResource for a foreignBookId: the wanted-cycle cache first, else the full book list
+        filtered CLIENT-side. [VERIFIED Readarr BookController] GET /api/v1/book accepts only authorId /
+        bookIds / titleSlug — an unknown `foreignBookId` param is ignored and the WHOLE library comes
+        back, so the old `payload[0]` silently matched every book against the library's first book."""
+        rec = self._records.get(str(foreign_id))
+        if isinstance(rec, dict):
+            return rec
+        r = self._client.get(f"{self._base}/api/v1/book", headers=self._headers, timeout=60.0)
+        r.raise_for_status()
+        payload = r.json()
+        for b in payload if isinstance(payload, list) else []:
+            if isinstance(b, dict) and str(b.get("foreignBookId")) == str(foreign_id):
+                self._records[str(foreign_id)] = b
+                return b
+        return None
+
+    def get_manifest(self, foreign_id: str) -> Optional[Manifest]:
         """BEST-EFFORT (ARR-02): build a neutral book Manifest (author->artist, title->album,
-        track_count=1, track_titles=None, kind='book') from the Readarr book record. ANY fault is
-        swallowed to a stub-safe empty Manifest — a manifest fault degrades the single book, it never
-        raises into the loop and never gates music. A book is one file, so track_count is always 1.
-        """
+        track_count=1, track_titles=None, kind='book') for THIS book. Returns None (the caller marks the
+        book stuck WITHOUT burning a search) when the book can't be resolved or has no title/author, and
+        on ANY fault — never raises into the loop, never gates music."""
         try:
-            r = self._client.get(
-                f"{self._base}/api/v1/book",
-                headers=self._headers,
-                params={"foreignBookId": foreign_id},
-                timeout=30.0,
-            )
-            r.raise_for_status()
-            payload = r.json()
-            rec = payload[0] if isinstance(payload, list) and payload else payload
-            if not isinstance(rec, dict):
-                rec = {}
+            rec = self._find_book(foreign_id)
+            if not rec:
+                log.warning("readarr get_manifest(%s): book not found -> unavailable", foreign_id)
+                return None
             author = rec.get("author") or {}
+            artist, title = author.get("authorName") or "", rec.get("title") or ""
+            if not artist or not title:
+                log.warning("readarr get_manifest(%s): record lacks title/author -> unavailable", foreign_id)
+                return None
+            year = None
+            rd = rec.get("releaseDate")
+            if isinstance(rd, str) and len(rd) >= 4 and rd[:4].isdigit():
+                year = int(rd[:4])
             return Manifest(
-                artist=author.get("authorName") or "",
-                album=rec.get("title") or "",
+                artist=artist,
+                album=title,
                 track_count=1,                 # a book is a single item — track-count doesn't apply
                 track_titles=None,             # omit the per-track sub-distance (graceful)
                 kind="book",
-                year=rec.get("releaseYear") if isinstance(rec.get("releaseYear"), int) else None,
+                year=year,
             )
-        except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
-            log.warning("readarr get_manifest(%s) degraded -> empty book manifest: %s", foreign_id, e)
-            return Manifest(artist="", album="", track_count=1, track_titles=None, kind="book")
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as e:
+            log.warning("readarr get_manifest(%s) degraded -> unavailable: %s", foreign_id, e)
+            return None
 
     # === Phase 4: BEST-EFFORT import methods — swallow->safe default, books never gate music ========
     # Mirror LidarrAdapter's import shapes (the explicit ManualImport(Move) path) but wrap EVERY body
@@ -219,11 +241,18 @@ class ReadarrAdapter:
     # (bookId/editionId/authorId) stay adapter-local (A5 — Readarr is unmaintained; a wrong guess
     # degrades the single book, music is untouched). Safe defaults: [] / None / False.
 
-    def manual_import_candidates(self, path: str, download_id: Optional[str] = None) -> list:
-        """BEST-EFFORT: GET the Readarr Manual Import mapping and return ONLY the importable subset
-        (adapter-filtered, mirroring Lidarr — empty `rejections` + a non-empty resolved track list),
-        so core stays *arr-key-blind. ANY fault swallows to [] (Pitfall 5 — core's filter step then
-        sees an empty list and the book goes to quarantine-on-failure; music is never affected)."""
+    def manual_import_candidates(
+        self, path: str, download_id: Optional[str] = None, expected_id: Optional[str] = None
+    ) -> list:
+        """BEST-EFFORT: GET the Readarr Manual Import mapping for a staged book FILE (or folder) and
+        return ONLY the importable subset, so core stays *arr-key-blind. ANY fault swallows to [].
+
+        [VERIFIED Readarr ManualImportResource] a book resource carries `book` / `author` /
+        `foreignEditionId` / `quality` / `rejections` — there is NO `tracks` key (that's Lidarr), so the
+        old `res.get("tracks")` filter dropped every book. Importable = no rejections AND matched to a
+        book; with `expected_id` (the gap's own book id) a file Readarr matched to a DIFFERENT book is
+        dropped too, so a wrong file can never be imported over another title. `folder` may be a single
+        file path (ManualImportService has a FileExists branch)."""
         try:
             r = self._client.get(
                 f"{self._base}/api/v1/manualimport",
@@ -240,37 +269,47 @@ class ReadarrAdapter:
             resources = r.json()
             if not isinstance(resources, list):
                 return []
-            return [
-                res for res in resources
-                if isinstance(res, dict) and not res.get("rejections") and res.get("tracks")
-            ]
-        except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
+            importable, dropped = [], []
+            for res in resources:
+                if not isinstance(res, dict):
+                    continue
+                book = res.get("book") if isinstance(res.get("book"), dict) else {}
+                book_id = book.get("id")
+                if res.get("rejections"):
+                    msgs = [x.get("reason") for x in res["rejections"] if isinstance(x, dict)]
+                    dropped.append(f"{res.get('name')}: {'; '.join(m for m in msgs if m) or 'rejected'}")
+                elif book_id is None:
+                    dropped.append(f"{res.get('name')}: not matched to a book")
+                elif expected_id is not None and str(book_id) != str(expected_id):
+                    dropped.append(f"{res.get('name')}: matched book {book_id}, wanted {expected_id}")
+                else:
+                    importable.append(res)
+            if dropped:
+                log.info("readarr manualimport dropped %d file(s): %s", len(dropped), " | ".join(dropped[:3]))
+            return importable
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as e:
             log.warning("readarr manual_import_candidates degraded -> []: %s", e)
             return []
 
     def execute_import(self, decisions: list) -> Optional[None]:
-        """BEST-EFFORT: POST an explicit ManualImport(move) command for the chosen book files
-        (mirrors Lidarr's A1 live-pinned envelope — never a blind rescan). Book wire fields
-        (bookId/editionId/authorId) stay adapter-local (A5). ANY fault swallows to None (the book
-        degrades; music is untouched).
+        """BEST-EFFORT: POST an explicit ManualImport(move) command for the chosen book files, then wait
+        (bounded) for the async command to finish so verify_imported reads the post-import state.
 
-        [A1 — PINNED LIVE 2026-05-31] importMode is LOWERCASE "move" (atomic hardlink, D-09);
-        replaceExistingFiles is top-level false; no per-file downloadId (mirrors lidarr.py). The
-        capture was taken against Lidarr; Readarr is the same Servarr v1 ManualImport command shape.
-        """
+        [VERIFIED Readarr ManualImportFile] files[] = path / authorId / bookId / foreignEditionId /
+        quality / indexerFlags / disableReleaseSwitching (no trackIds/editionId — those were Lidarr
+        shapes); replaceExistingFiles is command-level only. ANY fault swallows to None."""
         try:
             body = {
                 "name": "ManualImport",
-                "importMode": "move",   # [A1 LIVE] lowercase; "move" for the atomic hardlink (D-09)
-                "replaceExistingFiles": False,   # [A1 LIVE] top-level, as captured from the UI POST
-                "sendUpdatesToClient": True,     # [A1 LIVE] UI default (optional but mirrored)
+                "importMode": "move",
+                "replaceExistingFiles": False,
+                "sendUpdatesToClient": True,
                 "files": [
                     {
                         "path": d.get("path"),
                         "authorId": (d.get("author") or {}).get("id"),
                         "bookId": (d.get("book") or {}).get("id"),
-                        "editionId": d.get("editionId"),
-                        "trackIds": [t.get("id") for t in (d.get("tracks") or []) if isinstance(t, dict)],
+                        "foreignEditionId": d.get("foreignEditionId"),
                         "quality": d.get("quality"),
                         "indexerFlags": d.get("indexerFlags", 0),
                         "disableReleaseSwitching": False,
@@ -285,10 +324,31 @@ class ReadarrAdapter:
                 timeout=60.0,
             )
             r.raise_for_status()
+            cmd = r.json() if r.content else {}
+            self._await_command(cmd.get("id") if isinstance(cmd, dict) else None)
             return None
-        except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
+        except (httpx.HTTPError, ValueError, TypeError, KeyError, AttributeError) as e:
             log.warning("readarr execute_import degraded -> None (book skipped): %s", e)
             return None
+
+    def _await_command(self, command_id) -> None:
+        """Poll GET /api/v1/command/{id} until it leaves queued/started, bounded by _command_wait_seconds.
+        Best-effort: a missing id or a poll fault just stops waiting (verify_imported decides)."""
+        if command_id is None:
+            return
+        import time
+
+        deadline = time.monotonic() + self._command_wait_seconds
+        while time.monotonic() < deadline:
+            r = self._client.get(
+                f"{self._base}/api/v1/command/{command_id}", headers=self._headers, timeout=30.0
+            )
+            r.raise_for_status()
+            body = r.json()
+            status = str(body.get("status") or "").lower() if isinstance(body, dict) else ""
+            if status not in ("queued", "started"):
+                return   # completed / failed / aborted / unknown shape -> stop waiting
+            time.sleep(self._command_poll_seconds)
 
     def verify_imported(self, item: GapItem) -> bool:
         """BEST-EFFORT: confirm a real import by re-querying — True iff the book id LEFT the wanted
@@ -301,17 +361,25 @@ class ReadarrAdapter:
         try:
             still_wanted = set()
             for gap_type in ("missing", "cutoff"):
-                r = self._client.get(
-                    f"{self._base}/api/v1/wanted/{gap_type}",
-                    headers=self._headers,
-                    params={"page": 1, "pageSize": 100, "monitored": "true", "includeAuthor": "true"},
-                    timeout=30.0,
-                )
-                r.raise_for_status()
-                body = r.json()
-                for rec in (body.get("records") or []):
-                    if isinstance(rec, dict) and rec.get("id") is not None:
-                        still_wanted.add(str(rec["id"]))
+                page = 1
+                while page <= self._MAX_PAGES:
+                    r = self._client.get(
+                        f"{self._base}/api/v1/wanted/{gap_type}",
+                        headers=self._headers,
+                        params={"page": page, "pageSize": 100, "monitored": "true", "includeAuthor": "true"},
+                        timeout=30.0,
+                    )
+                    r.raise_for_status()
+                    body = r.json()
+                    batch = body.get("records") or []
+                    for rec in batch:
+                        if isinstance(rec, dict) and rec.get("id") is not None:
+                            still_wanted.add(str(rec["id"]))
+                    # Page 1 alone made any book past the first 100 wanted look "imported" (a false
+                    # POSITIVE that skips quarantine) — walk every page.
+                    if not batch or page * (body.get("pageSize") or 100) >= (body.get("totalRecords") or 0):
+                        break
+                    page += 1
             return item.arr_id not in still_wanted
         except (httpx.HTTPError, ValueError, TypeError, KeyError) as e:
             log.warning("readarr verify_imported degraded -> False (forces quarantine): %s", e)

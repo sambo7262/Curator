@@ -179,12 +179,19 @@ def test_get_quality_profile_degrades_on_fault_never_raises():
 
 
 def test_get_manifest_maps_book_to_neutral_manifest():
-    """A book record maps author->artist, title->album, track_count=1, kind='book'."""
-    book_json = [{"title": "Dune", "author": {"authorName": "Frank Herbert"}, "releaseYear": 1965}]
+    """A book record maps author->artist, title->album, track_count=1, kind='book'.
+
+    GET /api/v1/book has NO foreignBookId filter (Readarr ignores the param and returns the whole
+    library), so the adapter must pick THIS book by foreignBookId — never just the first record."""
+    library = [
+        {"id": 1, "foreignBookId": "other", "title": "Emma", "author": {"authorName": "Jane Austen"}},
+        {"id": 2, "foreignBookId": "foreign-book-1", "title": "Dune",
+         "author": {"authorName": "Frank Herbert"}, "releaseDate": "1965-08-01T00:00:00Z"},
+    ]
 
     def _handler(request: httpx.Request) -> httpx.Response:
         if request.url.path.endswith("/api/v1/book"):
-            return httpx.Response(200, json=book_json)
+            return httpx.Response(200, json=library)
         return httpx.Response(404, json={})
 
     client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr")
@@ -195,18 +202,51 @@ def test_get_manifest_maps_book_to_neutral_manifest():
     assert man.kind == "book"
     assert man.track_count == 1
     assert man.track_titles is None
+    assert man.year == 1965
+
+
+def test_get_manifest_unknown_book_is_unavailable():
+    """A foreignBookId not in the library -> None (acquire marks it stuck WITHOUT a search), not the
+    library's first book (the old payload[0] bug)."""
+    library = [{"id": 1, "foreignBookId": "other", "title": "Emma", "author": {"authorName": "Jane Austen"}}]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=library)
+
+    client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr")
+    assert _adapter(client).get_manifest("missing") is None
+
+
+def test_get_manifest_uses_wanted_cache_without_a_request():
+    """get_wanted() caches each record; get_manifest() for that book needs no extra GET /book."""
+    calls = []
+    wanted = {"page": 1, "pageSize": 100, "totalRecords": 1, "records": [
+        {"id": 5, "title": "Dune", "foreignBookId": "fb-5", "qualityProfileId": 1,
+         "author": {"authorName": "Frank Herbert"}},
+    ]}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        if "/wanted/missing" in request.url.path:
+            return httpx.Response(200, json=wanted)
+        if "/wanted/cutoff" in request.url.path:
+            return httpx.Response(200, json={"page": 1, "pageSize": 100, "totalRecords": 0, "records": []})
+        return httpx.Response(500, json={})
+
+    adapter = _adapter(httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr"))
+    adapter.get_wanted()
+    man = adapter.get_manifest("fb-5")
+    assert man.album == "Dune" and man.artist == "Frank Herbert"
+    assert not any(p.endswith("/api/v1/book") for p in calls)
 
 
 def test_get_manifest_degrades_on_fault_never_raises():
-    """ARR-02: a manifest fault degrades to a stub-safe empty book Manifest, never raising into the loop."""
+    """ARR-02: a manifest fault degrades to None (book unavailable this pass), never raising."""
     def _handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={"error": "down"})
 
     client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr")
-    man = _adapter(client).get_manifest("x")   # must NOT raise
-    assert isinstance(man, Manifest)
-    assert man.kind == "book"
-    assert man.track_count == 1
+    assert _adapter(client).get_manifest("x") is None   # must NOT raise
 
 
 def test_readarr_now_exposes_profile_and_manifest_methods(httpx_client):
@@ -235,17 +275,16 @@ def _book_item(arr_id="401", foreign_id="fb1"):
 
 
 def test_manual_import_candidates_returns_importable_subset_on_success():
-    """On success, readarr.manual_import_candidates returns ONLY the importable subset (adapter-filtered,
-    mirroring Lidarr): empty rejections + a non-empty resolved track/edition list. A rejected resource
-    is excluded — the book-side importability decision is also made in-adapter (core stays key-blind)."""
+    """Only resources with no rejections AND a matched `book` survive. Readarr's ManualImportResource
+    has NO `tracks` key (that was a Lidarr shape) — the old tracks filter dropped every book."""
     mapping = [
-        {"id": 1, "path": "/data/x/dune.epub", "book": {"id": 9}, "editionId": 90,
-         "tracks": [{"id": 700}], "quality": {"quality": {"id": 4, "name": "EPUB"}},
-         "rejections": [], "downloadId": "curator-readarr-1"},
-        {"id": 2, "path": "/data/x/cover.jpg", "book": None, "editionId": 0,
-         "tracks": [], "quality": {"quality": {"id": 0, "name": "Unknown"}},
-         "rejections": [{"reason": "Unknown Quality", "type": "permanent"}],
-         "downloadId": "curator-readarr-1"},
+        {"id": 1, "path": "/data/x/dune.epub", "name": "dune.epub", "book": {"id": 9},
+         "author": {"id": 3}, "foreignEditionId": "ed-90",
+         "quality": {"quality": {"id": 4, "name": "EPUB"}}, "rejections": []},
+        {"id": 2, "path": "/data/x/cover.jpg", "name": "cover.jpg", "book": None,
+         "quality": {"quality": {"id": 0, "name": "Unknown"}},
+         "rejections": [{"reason": "Unknown Quality", "type": "permanent"}]},
+        {"id": 3, "path": "/data/x/odd.epub", "name": "odd.epub", "book": None, "rejections": []},
     ]
 
     def _handler(request: httpx.Request) -> httpx.Response:
@@ -256,6 +295,43 @@ def test_manual_import_candidates_returns_importable_subset_on_success():
     client = httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr")
     candidates = _adapter(client).manual_import_candidates("/data/x", download_id="curator-readarr-1")
     assert [c["id"] for c in candidates] == [1]   # only the importable resource survives
+
+
+def test_manual_import_candidates_drops_file_matched_to_a_different_book():
+    """With expected_id, a file Readarr mapped to ANOTHER book is dropped (never imported over it)."""
+    mapping = [{"id": 1, "path": "/data/x/a.epub", "name": "a.epub", "book": {"id": 77}, "rejections": []}]
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, json=mapping)
+
+    adapter = _adapter(httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr"))
+    assert adapter.manual_import_candidates("/data/x/a.epub", expected_id="9") == []
+    assert [c["id"] for c in adapter.manual_import_candidates("/data/x/a.epub", expected_id="77")] == [1]
+
+
+def test_execute_import_posts_readarr_file_shape_and_waits_for_command():
+    """The command body uses Readarr's ManualImportFile fields (bookId/authorId/foreignEditionId, no
+    trackIds) and the adapter polls the async command until it completes."""
+    import json as _json
+    seen = {"body": None, "polls": 0}
+
+    def _handler(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            seen["body"] = _json.loads(request.content)
+            return httpx.Response(201, json={"id": 42, "status": "queued"})
+        if request.url.path.endswith("/api/v1/command/42"):
+            seen["polls"] += 1
+            return httpx.Response(200, json={"id": 42, "status": "started" if seen["polls"] < 2 else "completed"})
+        return httpx.Response(404, json={})
+
+    adapter = _adapter(httpx.Client(transport=httpx.MockTransport(_handler), base_url="http://test-arr"))
+    adapter._command_poll_seconds = 0
+    adapter.execute_import([{"path": "/data/x/dune.epub", "book": {"id": 9}, "author": {"id": 3},
+                             "foreignEditionId": "ed-90", "quality": {"quality": {"id": 4}}}])
+    f = seen["body"]["files"][0]
+    assert (f["path"], f["bookId"], f["authorId"], f["foreignEditionId"]) == ("/data/x/dune.epub", 9, 3, "ed-90")
+    assert "trackIds" not in f and seen["body"]["importMode"] == "move"
+    assert seen["polls"] == 2
 
 
 def test_manual_import_candidates_swallows_fault_to_empty():
