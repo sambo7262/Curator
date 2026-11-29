@@ -161,6 +161,9 @@ class SlskdClient:
         self._search_min_interval = search_min_interval
         self._search_gate = threading.Lock()
         self._last_search_at = 0.0                 # monotonic ts of the last submit (0 = never)
+        # Searches gc_searches saw still in progress on the previous sweep. Seen incomplete twice means
+        # slskd has hung it (typically a Soulseek disconnect mid-search during a VPN flap). Delete it.
+        self._gc_incomplete_seen: set = set()
 
     def _send(self, method: str, url: str, *, retry: bool = True, retry_status=(), **kwargs):
         """Issue one slskd request, riding out the VPN-reconnect window with a bounded retry.
@@ -273,7 +276,8 @@ class SlskdClient:
         search and could clip late responses. The scheduler now calls this BETWEEN batches instead —
         by then every search in the just-finished batch has fully finalized, so the DELETE is clean and
         the tracked set still never accumulates across the drain (the 409-on-duplicate guard the
-        original delete protected). An in-progress search (a later batch's, if any) is left alone."""
+        original delete protected). An in-progress search is left alone on first sighting; one still in
+        progress on the NEXT sweep is hung (slskd lost the Soulseek connection mid-search) and is deleted."""
         try:
             r = self._send("GET", f"{self._base}/searches", timeout=30.0)
             r.raise_for_status()
@@ -284,17 +288,27 @@ class SlskdClient:
         if not isinstance(body, list):
             return 0
         deleted = 0
+        still_incomplete = set()
         for s in body:
-            if not isinstance(s, dict) or not s.get("isComplete"):
+            if not isinstance(s, dict):
                 continue
             sid = s.get("id")
             if not sid:
                 continue
+            if not s.get("isComplete"):
+                # A search from the batch that just ended normally finishes within seconds, so a
+                # first sighting is left alone (deleting mid-finalize is the race noted above). Still
+                # incomplete on the next sweep means slskd hung it; without this it sat there forever.
+                if sid not in self._gc_incomplete_seen:
+                    still_incomplete.add(sid)
+                    continue
+                log.info("search GC: deleting hung search %s (in progress across two sweeps)", sid)
             try:
                 self.delete_search(sid)
                 deleted += 1
             except Exception as e:  # one stuck delete must not abort the sweep
                 log.debug("search GC delete of %s skipped (%s)", sid, e)
+        self._gc_incomplete_seen = still_incomplete
         return deleted
 
     def search_responses(self, search_id: str) -> list:

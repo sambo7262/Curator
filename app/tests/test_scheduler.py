@@ -461,5 +461,106 @@ def test_run_cycle_gc_searches_between_batches(monkeypatch):
     assert gc_slskd.gc_calls == 3, "one search-GC sweep per drained batch (5 items / cap 2 = 3 batches)"
 
 
+@pytest.mark.parametrize("raised_from", ["searching", "downloading", "importing"])
+def test_dispatch_restores_item_stranded_in_flight_by_a_fault(monkeypatch, raised_from):
+    """REGRESSION (searches stuck until a rebuild): acquire_item sets 'searching'/'downloading'/
+    'importing' as it goes; when it raised partway (VPN flap, slskd 5xx) the no-burn outcome wrote
+    nothing and the row stayed in-flight, which select_eligible never picks. It must be restored to
+    its pre-run status so the next cycle retries it."""
+    conn = _conn()
+    _seed_item(conn, 1, status="stuck", attempt_count=2)
+
+    def _fake_acquire(item, adapter, slskd, conn_, settings):
+        repo.set_status(conn_, item.arr_app, item.arr_id, raised_from)
+        raise RuntimeError("slskd 500 mid-flight")
+
+    monkeypatch.setattr(scheduler, "acquire_item", _fake_acquire)
+    lock = threading.Lock()
+    outcomes = scheduler.dispatch([_item(arr_id="1")], {"lidarr": FakeAdapter()}, object(), conn, lock,
+                                  _settings(max_concurrent=1))
+    assert outcomes == ["error-skip"]
+    row = conn.execute("SELECT status, attempt_count FROM items WHERE arr_id='1'").fetchone()
+    assert row["status"] == "stuck", "restored to its pre-run status, not left in-flight"
+    assert row["attempt_count"] == 2, "no attempt burned"
+
+
+def test_dispatch_restores_in_flight_on_infra_skip(monkeypatch):
+    """An INFRA_EXC mid-search (the VPN-flap ConnectError) maps to infra-skip; the row must not be
+    stranded in 'searching'."""
+    from core.acquire import INFRA_EXC
+    if not INFRA_EXC:
+        pytest.skip("httpx absent: nothing classifies as infra")
+    conn = _conn()
+    _seed_item(conn, 1, status="pending")
+
+    def _fake_acquire(item, adapter, slskd, conn_, settings):
+        repo.set_status(conn_, item.arr_app, item.arr_id, "searching")
+        raise INFRA_EXC[0]("vpn down")
+
+    monkeypatch.setattr(scheduler, "acquire_item", _fake_acquire)
+    lock = threading.Lock()
+    outcomes = scheduler.dispatch([_item(arr_id="1")], {"lidarr": FakeAdapter()}, object(), conn, lock,
+                                  _settings(max_concurrent=1))
+    assert outcomes == ["infra-skip"]
+    row = conn.execute("SELECT status FROM items WHERE arr_id='1'").fetchone()
+    assert row["status"] == "pending"
+
+
+def test_run_cycle_aborts_drain_when_whole_batch_is_infra(monkeypatch):
+    """A dead VPN/slskd must stop the drain after one all-infra batch (not grind the whole backlog
+    against it) and tell the daemon to retry soon."""
+    conn = _conn()
+    for i in range(10):
+        _seed_item(conn, i)
+    calls = {"n": 0}
+
+    def fake_acquire(item, adapter, slskd, conn_, settings):
+        calls["n"] += 1
+        return "infra-skip"
+
+    _patch_cycle_deps(monkeypatch, fake_acquire)
+    monkeypatch.setattr(scheduler, "run_one", lambda item, adapter, slskd, conn_, settings: fake_acquire(
+        item, adapter, slskd, conn_, settings))
+    lock = threading.Lock()
+    result = scheduler.run_cycle(_drain_app(conn, lock), _settings(max_concurrent=2), lock=lock)
+    assert result == scheduler.CYCLE_INFRA_ABORT
+    assert calls["n"] == 2, "only the first batch ran"
+
+
+def test_run_cycle_keeps_draining_on_mixed_batch(monkeypatch):
+    """One infra-skip in an otherwise healthy batch is a blip, not an outage: keep draining."""
+    conn = _conn()
+    for i in range(4):
+        _seed_item(conn, i)
+    calls = {"n": 0}
+
+    def fake_run_one(item, adapter, slskd, conn_, settings):
+        calls["n"] += 1
+        return "infra-skip" if item.arr_id == "0" else "stuck"
+
+    _patch_cycle_deps(monkeypatch, lambda *a: "stuck")
+    monkeypatch.setattr(scheduler, "run_one", fake_run_one)
+    lock = threading.Lock()
+    result = scheduler.run_cycle(_drain_app(conn, lock), _settings(max_concurrent=2), lock=lock)
+    assert result != scheduler.CYCLE_INFRA_ABORT
+    assert calls["n"] == 4
+
+
+def test_loop_uses_short_retry_after_infra_abort(monkeypatch):
+    """After an infra abort the daemon waits acq_infra_retry_seconds, not the 6h cadence."""
+    waits = []
+    sched = scheduler.Scheduler(object(), _settings(acq_poll_interval_seconds=21600.0,
+                                                    acq_infra_retry_seconds=300.0), threading.Lock())
+    monkeypatch.setattr(sched, "_tick", lambda first_pass: scheduler.CYCLE_INFRA_ABORT)
+
+    def _wait(t):
+        waits.append(t)
+        return True  # stop after the first wait
+
+    monkeypatch.setattr(sched._stop_event, "wait", _wait)
+    sched._run()
+    assert waits == [300.0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

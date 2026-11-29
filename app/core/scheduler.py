@@ -40,6 +40,7 @@ log = logging.getLogger(__name__)
 # search-collection window (~12s), which together pace slskd gently while the backlog drains. DRAIN_ROOM
 # is just a sanity ceiling on a single SELECT (far above any realistic ledger) so the query is bounded.
 DRAIN_ROOM = 100_000
+CYCLE_INFRA_ABORT = "infra-abort"  # run_cycle's return when the drain stopped on an unreachable slskd/VPN
 
 
 def _identity(item: GapItem) -> str:
@@ -207,6 +208,42 @@ def apply_result(conn, lock: threading.Lock, item: GapItem, outcome: str, settin
         repo.record_attempt(conn, item.arr_app, item.arr_id, attempt_count, next_at, status)
 
 
+# Outcomes that write nothing in apply_result (the item must stay eligible next cycle).
+_NO_BURN_OUTCOMES = frozenset({"infra-skip", "error-skip", "skip-usenet-active", "dry-run"})
+# Transient statuses acquire_item sets mid-run. select_eligible never picks these, so a row left in one
+# after an aborted run is invisible to the daemon until a container restart's reconcile resets it.
+_IN_FLIGHT_STATUSES = frozenset({"searching", "downloading", "importing"})
+
+
+def _current_status(conn, item: GapItem):
+    try:
+        row = repo.get_gap(conn, item.arr_app, item.arr_id)
+    except Exception:  # noqa: BLE001 — a status read must never block the work itself
+        return None
+    return row["status"] if row is not None else None
+
+
+def _restore_if_in_flight(conn, item: GapItem, prior) -> None:
+    """Un-strand an item whose run aborted mid-flight (infra/error-skip).
+
+    acquire_item drives the row to 'searching'/'downloading'/'importing' as it goes. When it raises
+    partway (a VPN flap ConnectError, an slskd 5xx) the no-burn outcome writes nothing, so the row
+    used to stay in that in-flight status: never eligible again until a rebuild's startup reconcile
+    reset it. That was the "searches get stuck until I rebuild the container" bug. Put the row back to
+    the status it had before this run (or 'pending' if unknown) so it retries next cycle with no
+    attempt burned."""
+    current = _current_status(conn, item)
+    if current not in _IN_FLIGHT_STATUSES:
+        return
+    restore = prior if prior and prior not in _IN_FLIGHT_STATUSES else "pending"
+    try:
+        repo.set_status(conn, item.arr_app, item.arr_id, restore)
+        log.info("%s: aborted while '%s' -> restored to '%s' (retry next cycle, no burn)",
+                 _identity(item), current, restore)
+    except Exception as e:  # noqa: BLE001
+        log.warning("%s: could not restore in-flight status (%s)", _identity(item), e)
+
+
 def dispatch(items: List[GapItem], by_app: Dict[str, Any], slskd, conn, lock: threading.Lock,
              settings) -> List[str]:
     """Run run_one over the eligible items in a ThreadPoolExecutor bounded at MAX_CONCURRENT (D-04 /
@@ -228,12 +265,16 @@ def dispatch(items: List[GapItem], by_app: Dict[str, Any], slskd, conn, lock: th
         if adapter is None:
             log.warning("%s: no adapter for arr_app -> infra-skip (no burn)", _identity(item))
             return "infra-skip"
+        prior = _current_status(locked, item)
         try:
-            return run_one(item, adapter, slskd, locked, settings)
+            outcome = run_one(item, adapter, slskd, locked, settings)
         except Exception as e:  # noqa: BLE001 — one item's fault must never abort the whole cycle
             log.exception("%s: unexpected fault -> error-skip (no burn); cycle continues (%s)",
                           _identity(item), e)
-            return "error-skip"
+            outcome = "error-skip"
+        if outcome in _NO_BURN_OUTCOMES:
+            _restore_if_in_flight(locked, item, prior)
+        return outcome
 
     with ThreadPoolExecutor(max_workers=max_workers) as pool:
         outcomes = list(pool.map(_work, items))
@@ -241,7 +282,7 @@ def dispatch(items: List[GapItem], by_app: Dict[str, Any], slskd, conn, lock: th
 
 
 def run_cycle(app, settings, first_pass: bool = False, lock: threading.Lock = None,
-              should_stop: Callable[[], bool] = None) -> None:
+              should_stop: Callable[[], bool] = None):
     """Run ONE acquisition cycle on the app's single retained connection (app.state.db).
 
     Steps: (1) under the writer lock, batched detect_gaps (D-15); (2) ensure_shares (D-10 self-heal,
@@ -316,6 +357,13 @@ def run_cycle(app, settings, first_pass: bool = False, lock: threading.Lock = No
                 for item, outcome in zip(batch, outcomes):
                     apply_result(conn, lock, item, outcome, settings)
                 done += len(batch)
+                if outcomes and all(o == "infra-skip" for o in outcomes):
+                    # slskd/VPN unreachable for the WHOLE batch: stop draining instead of hammering a
+                    # dead tunnel through the entire backlog (each item burning retries), and let the
+                    # daemon retry soon (acq_infra_retry_seconds) rather than after the full cadence.
+                    log.warning("scheduler cycle: whole batch infra-skipped (slskd/VPN unreachable) -> "
+                                "drain aborted at %d/%d; retrying soon", done, len(eligible))
+                    return CYCLE_INFRA_ABORT
                 # Deferred search cleanup (replaces the per-search delete that raced slskd's finalize):
                 # the batch's searches have all completed + finalized by now, so sweeping the COMPLETE
                 # ones here is a clean delete and keeps slskd's tracked-search set from accumulating
@@ -383,9 +431,13 @@ class Scheduler:
         # Boot cycle once immediately, then loop on the interval until stop_event is set.
         first = True
         while True:
-            self._tick(first_pass=first)
+            result = self._tick(first_pass=first)
             first = False
-            interval = self._current_settings().acq_poll_interval_seconds
+            settings = self._current_settings()
+            interval = settings.acq_poll_interval_seconds
+            if result == CYCLE_INFRA_ABORT:
+                interval = min(interval, getattr(settings, "acq_infra_retry_seconds", 300.0))
+                log.info("scheduler: infra abort -> next cycle in %ss", interval)
             # stop_event.wait returns True when the event is set (clean shutdown) — interruptible sleep.
             if self._stop_event.wait(interval):
                 break
@@ -402,7 +454,7 @@ class Scheduler:
                 log.warning("scheduler: settings re-read failed (%s); using last-known", e)
         return self._settings
 
-    def _tick(self, first_pass: bool) -> None:
+    def _tick(self, first_pass: bool):
         """Run one guarded cycle: re-read the kill-switch, then run_cycle. ANY exception is logged and
         swallowed so the loop continues (Pitfall 5 — the daemon never dies on a cycle fault)."""
         try:
@@ -410,7 +462,8 @@ class Scheduler:
             if not settings.acq_enabled:
                 log.info("scheduler: ACQ_ENABLED is false -> skipping cycle (kill-switch)")
                 return
-            run_cycle(self._app, settings, first_pass=first_pass, lock=self._lock,
-                      should_stop=self._stop_event.is_set)
+            return run_cycle(self._app, settings, first_pass=first_pass, lock=self._lock,
+                             should_stop=self._stop_event.is_set)
         except Exception as e:  # noqa: BLE001 — a cycle exception must NEVER kill the daemon (REL-01)
             log.exception("scheduler: cycle raised (%s); loop continues", e)
+            return None

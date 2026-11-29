@@ -88,6 +88,8 @@ class Settings:
     acq_recheck_seconds: float = 86400.0              # 'stuck' rest/recheck cooldown (24h): a search/match miss is NEVER exiled — it rests, then the daemon re-sweeps it (owner policy 2026-06: never permanently ignore a gap)
     acq_reset_stuck_on_start: bool = True             # boot re-arm: clear stuck/quarantined backoff on rebuild
     acq_clear_downloads_on_start: bool = True          # boot sweep: cancel orphaned slskd downloads + purge their staging
+    acq_infra_retry_seconds: float = 300.0            # a cycle aborted by an unreachable slskd/VPN retries after this (not the 6h cadence)
+    acq_download_max_seconds: float = 14400.0         # hard wall-clock ceiling per download (4h): a trickling peer can't block a batch forever
 
     @classmethod
     def from_env(cls) -> "Settings":
@@ -150,6 +152,8 @@ class Settings:
             not in ("0", "false", "no"),
             acq_clear_downloads_on_start=os.getenv("ACQ_CLEAR_DOWNLOADS_ON_START", "true").strip().lower()
             not in ("0", "false", "no"),
+            acq_infra_retry_seconds=float(os.getenv("ACQ_INFRA_RETRY_SECONDS", "300.0")),
+            acq_download_max_seconds=float(os.getenv("ACQ_DOWNLOAD_MAX_SECONDS", "14400.0")),
         )
 
 

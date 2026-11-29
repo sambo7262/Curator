@@ -458,6 +458,48 @@ def test_stall_falls_to_next_then_stuck(conn, settings):
     assert get_gap(conn, "lidarr", "42")["status"] == "stuck"
 
 
+def test_trickling_download_hits_wall_clock_ceiling(conn, settings):
+    """REGRESSION (daemon blocked on one transfer): a peer that advances a few bytes every poll never
+    trips the stall timer, and the drain waits on every worker in a batch, so it blocked the whole
+    daemon indefinitely. acq_download_max_seconds caps it: cancel + fall through -> stuck."""
+    from dataclasses import replace
+
+    settings = replace(settings, acq_download_max_seconds=50.0)
+    item = _gap()
+    _seed(conn, item)
+    cand = _candidate(folder="Slow", username="trickle")
+    script = {"trickle": [_P(i) for i in range(1, 1000)]}  # always advancing, never terminal
+    slskd = _FakeSlskdCandidates([cand], progress_script=script, complete_after=0)
+    clock = FakeClock()
+    out = acquire.acquire_item(
+        item, FakeAdapter(), slskd, conn, settings, now=clock,
+        gate_evaluate=_stub_gate({"Slow"}),
+        poll_hook=lambda: clock.advance(5.0),
+    )
+    assert out == "stuck"
+    assert [u for u, _ in slskd.cancelled][:1] == ["trickle"]
+
+
+def test_watch_fault_cleans_up_transfer_then_reraises(conn, settings):
+    """A fault mid-watch (VPN flap) must not leave the transfer running in slskd: cancel it, then let
+    the scheduler classify the fault."""
+    item = _gap()
+    _seed(conn, item)
+    cand = _candidate(folder="Flap", username="flappy")
+
+    class _Boom(_FakeSlskdCandidates):
+        def transfer_progress(self, handle):
+            raise RuntimeError("connection reset mid-download")
+
+    slskd = _Boom([cand], progress_script={}, complete_after=0)
+    with pytest.raises(RuntimeError):
+        acquire.acquire_item(
+            item, FakeAdapter(), slskd, conn, settings, now=FakeClock(),
+            gate_evaluate=_stub_gate({"Flap"}), poll_hook=lambda: None,
+        )
+    assert [u for u, _ in slskd.cancelled] == ["flappy"]
+
+
 def test_progress_then_complete_imports(conn, settings):
     """A peer whose bytes ADVANCE across polls resets the stall timer and reaches terminal success."""
     item = _gap()

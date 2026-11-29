@@ -188,7 +188,9 @@ def _watch_to_completion(slskd, handle, settings, now, poll_hook) -> str:
     tests use to advance the clock deterministically (production passes a real sleep). The stall timer
     resets on ANY byte increase (tolerant of slow-but-legitimate peers, Pitfall 4)."""
     last_bytes = -1
-    last_progress_at = now()
+    started_at = now()
+    last_progress_at = started_at
+    max_seconds = getattr(settings, "acq_download_max_seconds", 0) or 0
     while True:
         progress = slskd.transfer_progress(handle)
         if progress.terminal == "success":
@@ -199,6 +201,11 @@ def _watch_to_completion(slskd, handle, settings, now, poll_hook) -> str:
             last_bytes = progress.bytes_done
             last_progress_at = now()
         elif now() - last_progress_at > settings.acq_stall_seconds:
+            slskd.cancel_transfer(handle, remove=True)
+            return "stalled"
+        if max_seconds and now() - started_at > max_seconds:
+            # A peer trickling a few bytes per stall window never trips the stall timer, and the drain
+            # waits for every worker in a batch, so one such transfer blocked the whole daemon. Cap it.
             slskd.cancel_transfer(handle, remove=True)
             return "stalled"
         poll_hook()
@@ -441,7 +448,13 @@ def acquire_item(
         staging_path_str = str(staging_dir)
         staged_id = repo.record_staged_file(conn, item_id, staging_path_str) if item_id else None
 
-        outcome = _watch_to_completion(slskd, handle, settings, now, poll_hook)
+        try:
+            outcome = _watch_to_completion(slskd, handle, settings, now, poll_hook)
+        except BaseException:
+            # An aborted watch (VPN flap mid-download, shutdown) used to leave the transfer running in
+            # slskd and its partial files in staging. Clean up, then let the caller classify the fault.
+            _cleanup_abandoned(item, slskd, handle, staging_path_str, settings)
+            raise
         if outcome != "success":
             # stalled or hard failure (e.g. a partial 8/10-track grab) -> clean up the abandoned
             # download (cancel+remove from slskd + purge the staging leaf) so no junk is left behind,

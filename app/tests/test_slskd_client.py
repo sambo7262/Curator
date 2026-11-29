@@ -312,6 +312,26 @@ def test_gc_searches_deletes_only_completed(monkeypatch):
     assert not any(p.endswith("/searches/running-2") for p in deleted_paths)
 
 
+def test_gc_searches_deletes_hung_search_on_second_sweep():
+    """REGRESSION (searches stuck in slskd until a rebuild): a search still in progress across TWO
+    sweeps is hung (Soulseek dropped mid-search on a VPN flap) and must be deleted, or it sits in
+    slskd's list forever. First sighting is still left alone (the finalize race)."""
+    recorder = []
+    listing = [{"id": "hung-1", "isComplete": False}]
+    client, _ = _client_for(
+        [
+            (lambda r: r.method == "GET" and r.url.path.endswith("/searches"),
+             lambda r: httpx.Response(200, json=listing)),
+            (lambda r: r.method == "DELETE", lambda r: httpx.Response(204)),
+        ],
+        recorder,
+    )
+    assert client.gc_searches() == 0, "first sighting: left alone"
+    assert client.gc_searches() == 1, "second sighting: hung -> deleted"
+    deleted_paths = [rec["path"] for rec in recorder if rec["method"] == "DELETE"]
+    assert deleted_paths and deleted_paths[0].endswith("/searches/hung-1")
+
+
 def test_gc_searches_never_raises_on_list_fault():
     """A failed listing (e.g. 500 / VPN flap) must NOT raise — gc is best-effort cleanup; returns 0."""
     client, _ = _client_for(
